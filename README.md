@@ -489,11 +489,19 @@ If you encounter any issues or have suggestions, create an [issue](https://githu
 
 For a node displaying exactly one identifiable saved output image, open its node context menu and choose **Send image to Telegram**, then confirm. The original is sent as a document using the existing saved `Telegram.BotToken` and `Telegram.DefaultChatId`; there is no destination selector. Save those settings first. Missing settings are reported in the confirmation dialog. Ambiguous multiple images, temporary previews and unsupported images are not offered. Only PNG, JPEG and WebP under the output directory (up to 20 MiB) are accepted.
 
+### TelegramSender node and local files
+
+The original TelegramSender node builds its photo and optional PNG document in memory; it no longer writes `telegram_` files or creates subdirectories in the output directory. `filename_prefix` still controls the attachment filename and PNG metadata is retained in the original document; `subdirectory_name` remains for workflow compatibility but has no effect. Missing credentials, failed uploads and retries do not produce a local fallback file. Add a separate ComfyUI **Save Image** node if local persistence is required; its behavior is unchanged. Uploads remain asynchronous, so an interrupted process may lose an in-flight image.
+
 This feature supports **single-user mode only**; multi-user requests are rejected. Same-origin checks are not authentication: protect ComfyUI and its settings endpoints with a trusted authentication and network boundary before enabling access, and check reverse-proxy origin handling. Existing settings and legacy endpoints may expose tokens to authorized browser users. Never expose the service publicly without appropriate protection. A timeout can mean delivery is unknown: check Telegram before retrying. Deduplication is process-local, bounded and lost on restart; it does not guarantee exactly-once delivery. Real Telegram delivery has not been verified by the isolated mock tests.
 
 The preview is a server-read snapshot; the server verifies its SHA-256 before sending. Request IDs use cryptographic `getRandomValues`, including on non-localhost HTTP; if unavailable, sending fails closed. Plain HTTP is not confidential or authenticated: use HTTPS and a trusted access boundary. If image-context route initialization fails, a sanitized warning is logged and the existing nodes remain available; the image menu itself may be unavailable.
 
 ## 从节点菜单发送输出图片
+
+### TelegramSender 节点与本地文件
+
+原 TelegramSender 节点在内存中生成照片和可选 PNG 文档，不再向 output 写入 `telegram_` 文件，也不创建子目录。`filename_prefix` 仍决定附件名称，原始 PNG 文档保留元数据；`subdirectory_name` 为兼容已有工作流保留，但不再生效。缺少凭据、发送失败或重试时也不会保存本地副本。如需持久保存，请另接 ComfyUI 的 **Save Image** 节点，其行为不受影响。上传仍为异步，进程中断可能丢失正在发送的图片。
 
 当节点显示且能准确识别唯一一张已保存的输出图片时，打开节点右键菜单，选择**发送图片到 Telegram**并确认。原图以文件方式发送，复用已保存的 `Telegram.BotToken` 和 `Telegram.DefaultChatId`，无需选择目标；请先保存原有设置，缺失时弹窗会明确提示。多图不明确、临时预览和不支持的图片不会提供该菜单。仅支持输出目录内不超过 20 MiB 的 PNG、JPEG 和 WebP。
 

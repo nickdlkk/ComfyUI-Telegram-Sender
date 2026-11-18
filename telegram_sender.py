@@ -1,4 +1,5 @@
 import asyncio
+from io import BytesIO
 import os
 import re
 import requests
@@ -39,6 +40,13 @@ async def get_legacy_config(request):
 # Global queue (SEMAPHORE = 2)
 _upload_semaphore = threading.Semaphore(2)
 _upload_lock = threading.Lock()
+# Reserve before encoding: bounds both in-flight images and their retained bytes.
+# Saturation fails explicitly rather than blocking ComfyUI's async event loop.
+_image_slots = threading.BoundedSemaphore(4)
+
+
+class UploadCapacityError(RuntimeError):
+    pass
 
 # --- PART 2: IMPORT SETTINGS ---
 try:
@@ -170,7 +178,7 @@ class TelegramSender:
         bot_token = bot_token_override.strip() if bot_token_override else full_config.get("bot_token", "")
         
         if not bot_token:
-            print("[Telegram Sender] ⚠️ No bot token configured. Images will be saved locally.")
+            print("[Telegram Sender] ⚠️ No bot token configured. Images will not be sent or saved by this node.")
             bot_token = ""
         
         if not chat_id: chat_id = full_config.get("default_chat_id", "")
@@ -181,6 +189,12 @@ class TelegramSender:
         loras_in_workflow = await self._extract_loras_from_workflow(prompt, extra_pnginfo, enable_enhanced_metadata) if prompt else []
 
         for i, image in enumerate(images):
+            if not _image_slots.acquire(blocking=False):
+                raise UploadCapacityError(
+                    f"Telegram upload capacity exhausted at image {i}; "
+                    "earlier images may already have been sent. Retry only unsent images."
+                )
+            slot_owned = True
             try:
                 img_np = (255. * image.cpu().numpy()).astype(np.uint8)
                 pil_image = Image.fromarray(img_np)
@@ -228,13 +242,8 @@ class TelegramSender:
                 formatted_filename = self._format_filename(filename_prefix.strip(), pnginfo_dict)
                 if not formatted_filename: formatted_filename = f"telegram_temp_{int(time.time())}_{i}"
                 
-                save_dir = self.output_dir
-                if subdirectory_name.strip():
-                    formatted_subdir = self._format_filename(subdirectory_name.strip(), pnginfo_dict)
-                    save_dir = os.path.join(self.output_dir, formatted_subdir)
-                    os.makedirs(save_dir, exist_ok=True)
-                
-                temp_path = os.path.join(save_dir, f"{formatted_filename}.png")
+                # A Telegram attachment has a filename, not an output directory.
+                filename = os.path.basename(formatted_filename) + ".png"
                 
                 pnginfo = PngInfo()
                 if enable_enhanced_metadata and pnginfo_dict:
@@ -253,7 +262,9 @@ class TelegramSender:
                     for k, v in extra_pnginfo.items():
                         pnginfo.add_text(k, json.dumps(v) if isinstance(v, dict) else str(v))
                 
-                pil_image.save(temp_path, "PNG", pnginfo=pnginfo)
+                original_buffer = BytesIO()
+                pil_image.save(original_buffer, "PNG", pnginfo=pnginfo)
+                original = (filename, original_buffer.getvalue(), "image/png")
                 
                 target_chat_id = self._determine_chat_id(
                     chat_id, positive_prompt, negative_prompt, 
@@ -263,41 +274,36 @@ class TelegramSender:
                 
                 if not target_chat_id:
                     print("[Telegram Sender] ⚠️ No valid chat_id determined. Skipping image.")
-                    self._cleanup_file(temp_path)
                     continue
                 
                 # --- STEP 1: SEND PHOTO ---
-                photo_path = self._resize_image(temp_path, max_size, landscape_max_width)
-                if os.path.getsize(photo_path) > 10 * 1024 * 1024:
-                    photo_path = self._compress_image(photo_path)
-                
-                self._ensure_file_synced(photo_path)
+                photo = self._resize_image(original, max_size, landscape_max_width)
+                if len(photo[1]) > 10 * 1024 * 1024:
+                    photo = self._compress_image(photo)
                 
                 if bot_token and target_chat_id:
-                    threading.Thread(
-                        target=self._send_telegram_request,
-                        args=(photo_path, target_chat_id, bot_token, False, temp_path, retry_count, retry_delay),
-                        daemon=True
-                    ).start()
+                    thread = threading.Thread(
+                        target=self._send_image_job,
+                        args=(photo, original if send_as_document else None, target_chat_id,
+                              bot_token, retry_count, retry_delay),
+                        daemon=True)
+                    # Transfer ownership before start: an immediate worker may finish
+                    # before start() returns. Restore it if thread creation fails.
+                    slot_owned = False
+                    try:
+                        thread.start()
+                    except BaseException:
+                        slot_owned = True
+                        raise
                 else:
-                    print(f"[Telegram Sender] 💾 Saved image to {photo_path} (not sent)")
-                
-                # --- STEP 2: SEND DOCUMENT (AFTER PHOTO) ---
-                if send_as_document:
-                    self._ensure_file_synced(temp_path)
-                    time.sleep(2) # Delay
-                    if bot_token and target_chat_id:
-                        print(f"[Telegram Sender] 📄 Sending as Document...") # LOG
-                        threading.Thread(
-                            target=self._send_telegram_request,
-                            args=(temp_path, target_chat_id, bot_token, True, temp_path, retry_count, retry_delay),
-                            daemon=True
-                        ).start()
-                    else:
-                        print(f"[Telegram Sender] 💾 Saved original PNG to {temp_path} (not sent)")
+                    print("[Telegram Sender] ⚠️ Image not sent or saved by this node.")
 
             except Exception as e:
                 print(f"[Telegram Sender] ❌ Error processing image {i}: {e}")
+                raise
+            finally:
+                if slot_owned:
+                    _image_slots.release()
         
         return (images,)
 
@@ -414,83 +420,78 @@ class TelegramSender:
         
         return target_chat_id
 
-    def _resize_image(self, image_path, max_size, landscape_max_width):
+    def _resize_image(self, attachment, max_size, landscape_max_width):
         try:
-            with Image.open(image_path) as img:
+            with Image.open(BytesIO(attachment[1])) as img:
                 w, h = img.size
                 if w >= h:
-                    if w <= landscape_max_width: return image_path
+                    if w <= landscape_max_width: return attachment
                     max_val = landscape_max_width
                 else:
-                    if max(w, h) <= max_size: return image_path
+                    if max(w, h) <= max_size: return attachment
                     max_val = max_size
                 ratio = max_val / max(w, h)
-                new_size = (int(w * ratio), int(h * ratio))
-                img = img.resize(new_size, Image.LANCZOS)
-                temp_path = os.path.splitext(image_path)[0] + "_resized.jpg"
-                img.save(temp_path, "JPEG", quality=85, optimize=True)
-                return temp_path
-        except: return image_path
+                img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
+                output = BytesIO()
+                img.save(output, "JPEG", quality=85, optimize=True)
+                return (os.path.splitext(attachment[0])[0] + "_resized.jpg", output.getvalue(), "image/jpeg")
+        except Exception:
+            return attachment
 
-    def _compress_image(self, image_path, target_size=10 * 1024 * 1024):
-        temp_path = os.path.splitext(image_path)[0] + "_compressed.jpg"
-        quality = 85
+    def _compress_image(self, attachment, target_size=10 * 1024 * 1024):
         try:
-            with Image.open(image_path) as img:
-                while quality >= 30:
-                    img.save(temp_path, "JPEG", quality=quality, optimize=True)
-                    if os.path.getsize(temp_path) <= target_size: return temp_path
-                    quality -= 10
-                return temp_path
-        except: return image_path
+            with Image.open(BytesIO(attachment[1])) as img:
+                for quality in range(85, 29, -10):
+                    output = BytesIO()
+                    img.save(output, "JPEG", quality=quality, optimize=True)
+                    data = output.getvalue()
+                    if len(data) <= target_size: break
+                return (os.path.splitext(attachment[0])[0] + "_compressed.jpg", data, "image/jpeg")
+        except Exception:
+            return attachment
 
-    # --- ORIGINAL SEND LOGIC + TIMEOUT FIX ---
-    def _send_telegram_request(self, image_path, chat_id, bot_token, 
-                               as_document, original_path, retry_count, retry_delay):
+    def _send_image_job(self, photo, original, chat_id, bot_token, retry_count, retry_delay):
+        try:
+            self._send_telegram_request(photo, chat_id, bot_token, False, retry_count, retry_delay)
+            if original is not None:
+                time.sleep(2)
+                self._send_telegram_request(original, chat_id, bot_token, True, retry_count, retry_delay)
+        except Exception as e:
+            print(f"[Telegram Sender] ❌ Upload job failed: {type(e).__name__}")
+        finally:
+            _image_slots.release()
+
+    def _send_telegram_request(self, attachment, chat_id, bot_token,
+                               as_document, retry_count, retry_delay):
         with _upload_semaphore:
             method = "sendDocument" if as_document else "sendPhoto"
             param_name = "document" if as_document else "photo"
             url = f"https://api.telegram.org/bot{bot_token}/{method}"
-            
-            wait_time = 0
-            while not os.path.exists(image_path) and wait_time < 30:
-                time.sleep(0.1); wait_time += 0.1
-            
-            # TIMEOUT FIX: Increase timeout for slow internet
-            try:
-                file_size_mb = os.path.getsize(image_path) / (1024 * 1024)
-                timeout_val = max(60, min(600, 60 + int(file_size_mb * 10))) # Up to 10 min
-            except: timeout_val = 60
-
+            filename, data, mime = attachment
+            timeout_val = max(60, min(600, 60 + int(len(data) / (1024 * 1024) * 10)))
             for attempt in range(retry_count):
                 try:
-                    with open(image_path, 'rb') as f:
-                        response = requests.post(url, data={'chat_id': chat_id}, files={param_name: f}, timeout=timeout_val)
+                    # Each retry owns a fresh stream; photo and document threads never share a cursor.
+                    with BytesIO(data) as stream:
+                        response = requests.post(url, data={'chat_id': chat_id},
+                            files={param_name: (filename, stream, mime)}, timeout=timeout_val)
                     if response.ok:
-                        # LOG with Type
                         ftype = "Document" if as_document else "Photo"
                         print(f"[Telegram Sender] ✅ Sent to {chat_id} ({ftype})")
-                        if not as_document and image_path != original_path:
-                            try: os.remove(image_path)
-                            except: pass
                         return
-                    else:
-                        print(f"[Telegram Sender] ❌ Error: {response.text}")
+                    print(f"[Telegram Sender] ❌ Telegram rejected {method} (HTTP {getattr(response, 'status_code', 'unknown')})")
+                    # Only an explicit rate-limit rejection is safe to retry.
+                    if getattr(response, 'status_code', None) != 429:
+                        return
+                except requests.exceptions.ConnectTimeout:
+                    print(f"[Telegram Sender] ❌ Connection timeout for {method}")
                 except Exception as e:
-                    print(f"[Telegram Sender] ❌ Error: {e}")
-                time.sleep(retry_delay)
-
-    def _cleanup_file(self, path):
-        if path and os.path.exists(path) and "telegram_temp" in path:
-            try: os.remove(path)
-            except: pass
-
-    def _ensure_file_synced(self, file_path):
-        if not os.path.exists(file_path): return
-        try:
-            if hasattr(os, 'fsync'):
-                with open(file_path, 'rb') as f: os.fsync(f.fileno())
-        except: pass
+                    # A read timeout/reset may occur after Telegram accepted the upload.
+                    print(f"[Telegram Sender] ❌ {method} delivery uncertain: {type(e).__name__}; not retrying")
+                    return
+                if attempt + 1 < retry_count:
+                    time.sleep(retry_delay)
+            print(f"[Telegram Sender] ❌ {method} failed after {retry_count} attempts")
 
     def _normalize_seed_value(self, seed_value):
         """
