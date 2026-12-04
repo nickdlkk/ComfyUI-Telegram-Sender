@@ -141,6 +141,19 @@ class SenderMemoryTests(unittest.TestCase):
             self.run_node([self.image()], filename_prefix='exception')
         self.assertEqual(post.call_count, 1)
 
+    def test_spoiler_flag_sent_on_photo_and_skips_unprotected_document(self):
+        self.run_node([self.image()], cover_with_spoiler=True, send_as_document=True, filename_prefix='spoiler')
+        self.assertEqual(len(self.posts), 1)
+        photo = self.posts[0]
+        self.assertEqual(photo[2], 'photo')
+        self.assertEqual(photo[1].get('has_spoiler'), 'true')
+        self.assert_attachment(photo, 'PNG', 'image/png')
+
+    def test_spoiler_is_off_by_default(self):
+        self.run_node([self.image()], filename_prefix='plain')
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn('has_spoiler', self.posts[0][1])
+
 
 class RealThreadTests(unittest.TestCase):
     def setUp(self):

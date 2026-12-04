@@ -125,6 +125,7 @@ class TelegramSender:
                 "positive_prompt": ("STRING", {"default": "", "multiline": True, "forceInput": True}),
                 "negative_prompt": ("STRING", {"default": "", "multiline": True, "forceInput": True}),
                 "send_as_document": ("BOOLEAN", {"default": False}),
+                "cover_with_spoiler": ("BOOLEAN", {"default": False}),
                 "max_size": ("INT", {"default": 2560}),
                 "landscape_max_width": ("INT", {"default": 5120}),
                 "enable_nsfw_detection": ("BOOLEAN", {"default": False}),
@@ -166,7 +167,7 @@ class TelegramSender:
 
     async def send_to_telegram(self, images, chat_id="", bot_token_override="", 
                         positive_prompt="", negative_prompt="",
-                        send_as_document=False, max_size=2560, 
+                        send_as_document=False, cover_with_spoiler=False, max_size=2560, 
                         landscape_max_width=5120, enable_nsfw_detection=False,
                         nsfw_channel_id="", unsorted_channel_id="",
                         enable_lora_routing=True, retry_count=3, retry_delay=5,
@@ -282,10 +283,16 @@ class TelegramSender:
                     photo = self._compress_image(photo)
                 
                 if bot_token and target_chat_id:
+                    # Telegram documents have no spoiler cover; never send the
+                    # unprotected original when the spoiler switch is enabled.
+                    document = original if send_as_document else None
+                    if document is not None and cover_with_spoiler:
+                        print("[Telegram Sender] ⚠️ Document copy skipped: Telegram documents cannot be spoiler-covered.")
+                        document = None
                     thread = threading.Thread(
                         target=self._send_image_job,
-                        args=(photo, original if send_as_document else None, target_chat_id,
-                              bot_token, retry_count, retry_delay),
+                        args=(photo, document, target_chat_id,
+                              bot_token, retry_count, retry_delay, cover_with_spoiler),
                         daemon=True)
                     # Transfer ownership before start: an immediate worker may finish
                     # before start() returns. Restore it if thread creation fails.
@@ -450,9 +457,9 @@ class TelegramSender:
         except Exception:
             return attachment
 
-    def _send_image_job(self, photo, original, chat_id, bot_token, retry_count, retry_delay):
+    def _send_image_job(self, photo, original, chat_id, bot_token, retry_count, retry_delay, spoiler=False):
         try:
-            self._send_telegram_request(photo, chat_id, bot_token, False, retry_count, retry_delay)
+            self._send_telegram_request(photo, chat_id, bot_token, False, retry_count, retry_delay, spoiler)
             if original is not None:
                 time.sleep(2)
                 self._send_telegram_request(original, chat_id, bot_token, True, retry_count, retry_delay)
@@ -462,22 +469,27 @@ class TelegramSender:
             _image_slots.release()
 
     def _send_telegram_request(self, attachment, chat_id, bot_token,
-                               as_document, retry_count, retry_delay):
+                               as_document, retry_count, retry_delay, spoiler=False):
         with _upload_semaphore:
             method = "sendDocument" if as_document else "sendPhoto"
             param_name = "document" if as_document else "photo"
             url = f"https://api.telegram.org/bot{bot_token}/{method}"
             filename, data, mime = attachment
+            # Bot API supports has_spoiler only for media previews (photo/video/animation).
+            form = {'chat_id': chat_id}
+            if spoiler and not as_document:
+                form['has_spoiler'] = 'true'
             timeout_val = max(60, min(600, 60 + int(len(data) / (1024 * 1024) * 10)))
             for attempt in range(retry_count):
                 try:
                     # Each retry owns a fresh stream; photo and document threads never share a cursor.
                     with BytesIO(data) as stream:
-                        response = requests.post(url, data={'chat_id': chat_id},
+                        response = requests.post(url, data=form,
                             files={param_name: (filename, stream, mime)}, timeout=timeout_val)
                     if response.ok:
                         ftype = "Document" if as_document else "Photo"
-                        print(f"[Telegram Sender] ✅ Sent to {chat_id} ({ftype})")
+                        covered = " (spoiler)" if spoiler and not as_document else ""
+                        print(f"[Telegram Sender] ✅ Sent to {chat_id} ({ftype}{covered})")
                         return
                     print(f"[Telegram Sender] ❌ Telegram rejected {method} (HTTP {getattr(response, 'status_code', 'unknown')})")
                     # Only an explicit rate-limit rejection is safe to retry.

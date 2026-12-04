@@ -185,6 +185,7 @@ All this data is saved in PNG metadata in A1111 format.
 | **positive_prompt** | STRING | "" | Positive prompt (connect CLIP Text Encode) |
 | **negative_prompt** | STRING | "" | Negative prompt (connect CLIP Text Encode) |
 | **send_as_document** | BOOLEAN | False | Send as file instead of photo |
+| **cover_with_spoiler** | BOOLEAN | False | Send the photo covered by Telegram's spoiler blur (tap to reveal). Not compatible with documents: when enabled, the `send_as_document` copy is skipped |
 | **max_size** | INT | 2560 | Max size for portrait/square images (px) |
 | **landscape_max_width** | INT | 5120 | Max width for landscape images (px) |
 | **enable_nsfw_detection** | BOOLEAN | False | Enable NSFW detection in prompt |
